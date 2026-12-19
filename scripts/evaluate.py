@@ -118,6 +118,7 @@ def load_model_and_tokenizer(
         id2label=id2label,
         label2id=label2id,
         dtype=dtype,
+        use_kernels=False,
     )
     model.config.pad_token_id = tokenizer.pad_token_id
 

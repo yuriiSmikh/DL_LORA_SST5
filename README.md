@@ -50,8 +50,19 @@ python scripts/download_assets.py
 # Train the head-only (linear probe) baseline on SST-5
 python scripts/train.py --mode head_only --epochs 5 --output-dir outputs/head_only
 
-# Evaluate the trained checkpoint on the validation split
-python scripts/evaluate.py --model-path outputs/head_only
+# Train an individual LoRA ablation (lora_attn, lora_mlp, or lora_both) for 10 epochs
+# while keeping all per-epoch adapter checkpoints and live epoch_metrics.{csv,jsonl}
+python scripts/train.py --mode lora_both --epochs 10 --keep-epoch-checkpoints
+
+# Run the full 3-ablation convergence study (lora_attn, lora_mlp, lora_both),
+# evaluate best checkpoints, and generate summary tables + convergence plots under results/
+python scripts/run_lora_ablations.py
+
+# Evaluate the best saved checkpoint (or adapter) on the validation split
+python scripts/evaluate.py --model-path outputs/lora_both
+
+# Evaluate a specific intermediate epoch checkpoint directly
+python scripts/evaluate.py --model-path outputs/lora_both/checkpoint-534
 
 # Evaluate and export metrics to JSON (for report tables/plots)
 python scripts/evaluate.py --model-path outputs/head_only --output-json results/head_only_val.json

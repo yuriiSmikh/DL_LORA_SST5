@@ -1,21 +1,24 @@
 """Fine-tune SmolLM2-360M on SST-5 sequence classification using Hugging Face Trainer.
 
-Supports the frozen-backbone linear probe (`--mode head_only`) and exposes a
-LoRA/QLoRA-ready CLI so `lora_attn`, `lora_mlp`, `lora_both`, QLoRA, and `full`
-fine-tuning can be plugged into `configure_trainable_model(...)` without
-changing the CLI or training pipeline.
+Supports the frozen-backbone linear probe (`--mode head_only`) and LoRA target-module
+ablations (`--mode lora_attn`, `--mode lora_mlp`, `--mode lora_both`), while keeping
+QLoRA and `full` fine-tuning pre-wired in `configure_trainable_model(...)`.
 
 Examples:
     # Train the head-only (linear probe) baseline on SST-5
     python scripts/train.py --mode head_only --epochs 5 --output-dir outputs/head_only
 
+    # Train a 10-epoch LoRA ablation while keeping all per-epoch adapter checkpoints
+    python scripts/train.py --mode lora_both --epochs 10 --keep-epoch-checkpoints
+
     # Evaluate the resulting checkpoint
-    python scripts/evaluate.py --model-path outputs/head_only
+    python scripts/evaluate.py --model-path outputs/lora_both
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import shutil
 import time
@@ -25,6 +28,7 @@ from typing import Any
 import numpy as np
 import torch
 from datasets import load_dataset
+from peft import LoraConfig, PeftModel, TaskType, get_peft_model
 from sklearn.metrics import accuracy_score, f1_score
 from transformers import (
     AutoModelForSequenceClassification,
@@ -32,6 +36,9 @@ from transformers import (
     DataCollatorWithPadding,
     EvalPrediction,
     Trainer,
+    TrainerCallback,
+    TrainerControl,
+    TrainerState,
     TrainingArguments,
     set_seed,
 )
@@ -124,13 +131,237 @@ def configure_trainable_model(
             param.requires_grad = True
         return model
 
-    if args.mode in ("lora_attn", "lora_mlp", "lora_both", "full"):
+    if args.mode in LORA_TARGET_PRESETS:
+        target_modules = (
+            args.lora_target_modules
+            if args.lora_target_modules is not None
+            else LORA_TARGET_PRESETS[args.mode]
+        )
+        # Keep classification head in fp32 before PEFT copies it into modules_to_save
+        model.score.to(torch.float32)
+        lora_config = LoraConfig(
+            task_type=TaskType.SEQ_CLS,
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            target_modules=target_modules,
+            bias="none",
+        )
+        return get_peft_model(model, lora_config)
+
+    if args.mode == "full":
         raise NotImplementedError(
-            f"--mode {args.mode!r} is not implemented yet. "
-            "Currently only --mode head_only is enabled."
+            "--mode 'full' is not implemented yet. "
+            "Currently --mode head_only, lora_attn, lora_mlp, and lora_both are enabled."
         )
 
     raise ValueError(f"Unsupported mode: {args.mode}")
+
+
+EPOCH_METRIC_FIELDS = [
+    "epoch",
+    "step",
+    "train_loss",
+    "eval_loss",
+    "eval_macro_f1",
+    "eval_accuracy",
+    "eval_weighted_f1",
+    "learning_rate",
+    "elapsed_s",
+    "is_best_so_far",
+    "checkpoint_dir",
+]
+
+
+class ConvergenceLoggerCallback(TrainerCallback):
+    """Live-flush per-epoch training & validation metrics to CSV and JSONL."""
+
+    def __init__(
+        self,
+        output_dir: Path,
+        metric_for_best: str,
+        keep_epoch_checkpoints: bool,
+    ) -> None:
+        self.output_dir = output_dir
+        self.metric_for_best = metric_for_best
+        self.metric_key = f"eval_{metric_for_best}"
+        self.greater_is_better = metric_for_best != "loss"
+        self.keep_epoch_checkpoints = keep_epoch_checkpoints
+
+        self.csv_path = output_dir / "epoch_metrics.csv"
+        self.jsonl_path = output_dir / "epoch_metrics.jsonl"
+
+        self.active = False
+        self.train_start_time = 0.0
+        self.last_train_log: dict[str, Any] = {}
+        self.best_metric_value: float | None = None
+        self.rows: list[dict[str, Any]] = []
+
+    def on_train_begin(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        **kwargs: Any,
+    ) -> None:
+        self.active = True
+        self.train_start_time = time.perf_counter()
+        self.last_train_log = {}
+        self.best_metric_value = None
+        self.rows = []
+        # Remove stale per-epoch logs from prior runs in the same output_dir
+        for path in (self.csv_path, self.jsonl_path):
+            if path.exists():
+                path.unlink()
+
+    def on_log(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        logs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if not self.active or not logs:
+            return
+        if "loss" in logs:
+            self.last_train_log = {
+                "loss": logs.get("loss"),
+                "grad_norm": logs.get("grad_norm"),
+                "learning_rate": logs.get("learning_rate"),
+                "step": state.global_step,
+            }
+
+    def on_evaluate(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        metrics: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if not self.active or not state.is_world_process_zero or not metrics:
+            return
+
+        current_val = metrics.get(self.metric_key)
+        is_best = False
+        if current_val is not None:
+            current_val_f = float(current_val)
+            if self.best_metric_value is None:
+                is_best = True
+            elif self.greater_is_better:
+                is_best = current_val_f > self.best_metric_value
+            else:
+                is_best = current_val_f < self.best_metric_value
+            if is_best:
+                self.best_metric_value = current_val_f
+
+        epoch_val = round(float(state.epoch), 4) if state.epoch is not None else None
+        elapsed_s = round(time.perf_counter() - self.train_start_time, 2)
+        checkpoint_dir = (
+            f"checkpoint-{state.global_step}" if self.keep_epoch_checkpoints else ""
+        )
+
+        row: dict[str, Any] = {
+            "epoch": epoch_val,
+            "step": int(state.global_step),
+            "train_loss": self.last_train_log.get("loss"),
+            "eval_loss": metrics.get("eval_loss"),
+            "eval_macro_f1": metrics.get("eval_macro_f1"),
+            "eval_accuracy": metrics.get("eval_accuracy"),
+            "eval_weighted_f1": metrics.get("eval_weighted_f1"),
+            "learning_rate": self.last_train_log.get("learning_rate"),
+            "elapsed_s": elapsed_s,
+            "is_best_so_far": is_best,
+            "checkpoint_dir": checkpoint_dir,
+        }
+        self.rows.append(row)
+
+        write_header = not self.csv_path.exists()
+        with self.csv_path.open("a", encoding="utf-8", newline="") as f_csv:
+            writer = csv.DictWriter(f_csv, fieldnames=EPOCH_METRIC_FIELDS)
+            if write_header:
+                writer.writeheader()
+            writer.writerow(row)
+            f_csv.flush()
+
+        with self.jsonl_path.open("a", encoding="utf-8") as f_jsonl:
+            f_jsonl.write(json.dumps(row) + "\n")
+            f_jsonl.flush()
+
+        tr_loss_str = (
+            f"{row['train_loss']:.4f}" if row["train_loss"] is not None else "  n/a "
+        )
+        ev_loss_str = (
+            f"{row['eval_loss']:.4f}" if row["eval_loss"] is not None else "  n/a "
+        )
+        f1_str = (
+            f"{row['eval_macro_f1'] * 100:5.2f}%"
+            if row["eval_macro_f1"] is not None
+            else " n/a "
+        )
+        acc_str = (
+            f"{row['eval_accuracy'] * 100:5.2f}%"
+            if row["eval_accuracy"] is not None
+            else " n/a "
+        )
+        lr_str = (
+            f"{row['learning_rate']:.2e}"
+            if row["learning_rate"] is not None
+            else "   n/a  "
+        )
+        ep_str = f"{epoch_val:4.1f}" if epoch_val is not None else " n/a"
+        best_tag = " [* BEST]" if is_best else ""
+        print(
+            f"[Epoch {ep_str} | step {row['step']:4d}] "
+            f"train_loss={tr_loss_str} | eval_loss={ev_loss_str} | "
+            f"macro_f1={f1_str} | acc={acc_str} | lr={lr_str} | "
+            f"t={elapsed_s:6.1f}s{best_tag}",
+            flush=True,
+        )
+
+    def on_train_end(
+        self,
+        args: TrainingArguments,
+        state: TrainerState,
+        control: TrainerControl,
+        **kwargs: Any,
+    ) -> None:
+        self.active = False
+
+    def build_convergence_summary(self) -> dict[str, Any]:
+        if not self.rows:
+            return {}
+
+        valid_metric_rows = [r for r in self.rows if r.get(self.metric_key) is not None]
+        if valid_metric_rows:
+            best_row = (
+                max(valid_metric_rows, key=lambda r: float(r[self.metric_key]))
+                if self.greater_is_better
+                else min(valid_metric_rows, key=lambda r: float(r[self.metric_key]))
+            )
+        else:
+            best_row = self.rows[-1]
+
+        valid_loss_rows = [r for r in self.rows if r.get("eval_loss") is not None]
+        min_loss_row = (
+            min(valid_loss_rows, key=lambda r: float(r["eval_loss"]))
+            if valid_loss_rows
+            else self.rows[-1]
+        )
+        final_row = self.rows[-1]
+
+        return {
+            "best_epoch": best_row.get("epoch"),
+            "best_step": best_row.get("step"),
+            "best_metric_name": self.metric_key,
+            "best_metric_value": best_row.get(self.metric_key),
+            "min_eval_loss_epoch": min_loss_row.get("epoch"),
+            "min_eval_loss": min_loss_row.get("eval_loss"),
+            "final_epoch": final_row.get("epoch"),
+            "final_epoch_eval_macro_f1": final_row.get("eval_macro_f1"),
+            "final_epoch_eval_loss": final_row.get("eval_loss"),
+        }
 
 
 def compute_metrics(eval_pred: EvalPrediction) -> dict[str, float]:
@@ -146,13 +377,23 @@ def compute_metrics(eval_pred: EvalPrediction) -> dict[str, float]:
 
 
 def directory_size_mb(path: Path, exclude_names: set[str] | None = None) -> float:
+    """Return total size in MiB of top-level files in `path` (excludes checkpoint-* subdirs)."""
     excluded = exclude_names or set()
     total_bytes = sum(
         f.stat().st_size
-        for f in path.rglob("*")
+        for f in path.iterdir()
         if f.is_file() and f.name not in excluded
     )
     return total_bytes / (1024**2)
+
+
+def find_weights_file_mb(path: Path) -> float | None:
+    """Return size in MiB of the saved weights file (adapter or full model)."""
+    for filename in ("adapter_model.safetensors", "model.safetensors"):
+        candidate = path / filename
+        if candidate.is_file():
+            return candidate.stat().st_size / (1024**2)
+    return None
 
 
 def cleanup_intermediate_checkpoints(output_dir: Path) -> None:
@@ -172,7 +413,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="head_only",
         choices=list(VALID_MODES),
-        help="Training mode (default: head_only). LoRA and full modes are pre-wired stubs.",
+        help="Training mode (default: head_only). Supports head_only, lora_attn, lora_mlp, lora_both.",
     )
 
     # Paths
@@ -253,6 +494,12 @@ def parse_args() -> argparse.Namespace:
         default="macro_f1",
         choices=["macro_f1", "accuracy", "loss"],
         help="Validation metric used to select the best checkpoint (default: macro_f1).",
+    )
+    parser.add_argument(
+        "--keep-epoch-checkpoints",
+        action="store_true",
+        default=False,
+        help="Keep every intermediate per-epoch checkpoint-<step> directory alongside the best model.",
     )
 
     # LoRA / QLoRA API (pre-wired for future phases)
@@ -413,18 +660,25 @@ def main() -> None:
         optim="adamw_torch",
         eval_strategy="epoch",
         save_strategy="epoch",
-        save_total_limit=1,
+        save_total_limit=None if args.keep_epoch_checkpoints else 1,
         save_only_model=True,
         load_best_model_at_end=True,
         metric_for_best_model=args.metric_for_best,
         greater_is_better=(args.metric_for_best != "loss"),
         logging_strategy="epoch",
+        label_names=["labels"],
         bf16=use_bf16,
         fp16=use_fp16,
         use_cpu=(device.type == "cpu"),
         seed=args.seed,
         data_seed=args.seed,
         report_to="none",
+    )
+
+    convergence_cb = ConvergenceLoggerCallback(
+        output_dir=output_dir,
+        metric_for_best=args.metric_for_best,
+        keep_epoch_checkpoints=args.keep_epoch_checkpoints,
     )
 
     trainer = Trainer(
@@ -435,6 +689,7 @@ def main() -> None:
         processing_class=tokenizer,
         data_collator=collator,
         compute_metrics=compute_metrics,
+        callbacks=[convergence_cb],
     )
 
     if device.type == "cuda":
@@ -463,12 +718,19 @@ def main() -> None:
     elif use_fp16:
         trainer.model.to(torch.float16)
 
-    # Save best model + tokenizer directly into output_dir and clean up checkpoint-* dirs
+    # Save best model + tokenizer directly into output_dir
     trainer.save_model(str(output_dir))
     tokenizer.save_pretrained(str(output_dir))
-    cleanup_intermediate_checkpoints(output_dir)
+    if not args.keep_epoch_checkpoints:
+        cleanup_intermediate_checkpoints(output_dir)
 
-    saved_checkpoint_mb = directory_size_mb(output_dir, exclude_names={"train_summary.json"})
+    saved_checkpoint_mb = directory_size_mb(
+        output_dir,
+        exclude_names={"train_summary.json", "epoch_metrics.csv", "epoch_metrics.jsonl"},
+    )
+    weights_file_mb = find_weights_file_mb(output_dir)
+    adapter_only_save = isinstance(trainer.model, PeftModel)
+    convergence_summary = convergence_cb.build_convergence_summary()
 
     summary = {
         "config": {
@@ -485,6 +747,7 @@ def main() -> None:
             "warmup_ratio": args.warmup_ratio,
             "max_length": args.max_length,
             "metric_for_best": args.metric_for_best,
+            "keep_epoch_checkpoints": args.keep_epoch_checkpoints,
             "lora_r": args.lora_r,
             "lora_alpha": args.lora_alpha,
             "lora_dropout": args.lora_dropout,
@@ -504,7 +767,11 @@ def main() -> None:
             "total_train_time_s": total_train_time_s,
             "peak_gpu_memory_mb": peak_gpu_memory_mb,
             "saved_checkpoint_mb": saved_checkpoint_mb,
+            "weights_file_mb": weights_file_mb,
+            "adapter_only_save": adapter_only_save,
+            "kept_epoch_checkpoints": args.keep_epoch_checkpoints,
         },
+        "convergence": convergence_summary,
         "best_metric_name": f"eval_{args.metric_for_best}",
         "best_metric_value": trainer.state.best_metric,
         "final_validation_metrics": {
@@ -526,13 +793,25 @@ def main() -> None:
     print(f"Train time       : {total_train_time_s:.2f} s")
     if peak_gpu_memory_mb is not None:
         print(f"Peak GPU mem     : {peak_gpu_memory_mb:.1f} MB")
-    print(f"Saved checkpoint : {saved_checkpoint_mb:.2f} MB -> {output_dir}")
+    weights_note = f" (weights: {weights_file_mb:.2f} MB)" if weights_file_mb is not None else ""
+    print(f"Saved checkpoint : {saved_checkpoint_mb:.2f} MB{weights_note} -> {output_dir}")
     print("-" * 68)
-    print(f"Best metric      : eval_{args.metric_for_best} = {trainer.state.best_metric:.4f}")
+    best_ep = convergence_summary.get("best_epoch")
+    best_ep_note = f" (epoch {best_ep:g})" if best_ep is not None else ""
+    print(
+        f"Best metric      : eval_{args.metric_for_best} = "
+        f"{trainer.state.best_metric:.4f}{best_ep_note}"
+    )
+    if convergence_summary.get("min_eval_loss") is not None:
+        print(
+            f"Min val loss     : {convergence_summary['min_eval_loss']:.4f} "
+            f"(epoch {convergence_summary['min_eval_loss_epoch']:g})"
+        )
     print(f"Val Macro F1     : {final_val_metrics['eval_macro_f1'] * 100:6.2f}%")
     print(f"Val Accuracy     : {final_val_metrics['eval_accuracy'] * 100:6.2f}%")
     print(f"Val Weighted F1  : {final_val_metrics['eval_weighted_f1'] * 100:6.2f}%")
     print(f"Val Loss         : {final_val_metrics['eval_loss']:6.4f}")
+    print(f"Epoch metrics    : {convergence_cb.csv_path}")
     print(f"Summary JSON     : {summary_path}")
     print("=" * 68)
 
