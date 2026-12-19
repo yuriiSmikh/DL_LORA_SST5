@@ -27,9 +27,10 @@ wandb/
 *.pt
 *.pth
 
-# Cache & data
+# Cache, data & pretrained models
 .cache/
 data/
+models/
 hf_cache/
 
 # OS / IDE

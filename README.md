@@ -4,8 +4,12 @@
 
 ## Environment Setup
 
+Requires Python 3.12+.
+
+### Windows (NVIDIA CUDA)
+
 ```powershell
-# 1. Create and activate virtual environment (Python 3.12)
+# 1. Create and activate virtual environment
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
@@ -14,4 +18,28 @@ pip install torch --index-url https://download.pytorch.org/whl/cu128
 
 # 3. Install Hugging Face fine-tuning tools and dependencies
 pip install -r requirements.txt
+```
+
+### macOS (Apple Silicon MPS / CPU)
+
+```bash
+# 1. Create and activate virtual environment
+python3 -m venv .venv
+source .venv/bin/activate
+
+# 2. Install PyTorch (includes Apple Silicon MPS support by default)
+pip install torch
+
+# 3. Install Hugging Face fine-tuning tools and dependencies
+pip install -r requirements.txt
+```
+
+> **Note for macOS:** `bitsandbytes` is mainly used for 4-bit/8-bit QLoRA on NVIDIA CUDA GPUs. If `pip install -r requirements.txt` runs into issues with `bitsandbytes` on your Mac, install the remaining packages without it (standard LoRA and full fine-tuning run natively on MPS/CPU).
+
+## Download Model & Dataset
+
+Download `HuggingFaceTB/SmolLM2-360M` into `models/SmolLM2-360M/` and `SetFit/sst5` into `data/sst5/` (both directories are gitignored):
+
+```bash
+python scripts/download_assets.py
 ```
