@@ -43,3 +43,16 @@ Download `HuggingFaceTB/SmolLM2-360M` into `models/SmolLM2-360M/` and `SetFit/ss
 ```bash
 python scripts/download_assets.py
 ```
+
+## Training & Evaluation
+
+```bash
+# Train the head-only (linear probe) baseline on SST-5
+python scripts/train.py --mode head_only --epochs 5 --output-dir outputs/head_only
+
+# Evaluate the trained checkpoint on the validation split
+python scripts/evaluate.py --model-path outputs/head_only
+
+# Evaluate and export metrics to JSON (for report tables/plots)
+python scripts/evaluate.py --model-path outputs/head_only --output-json results/head_only_val.json
+```
