@@ -47,6 +47,10 @@ python scripts/download_assets.py
 ## Training & Evaluation
 
 ```bash
+# Run the full end-to-end pipeline (downloads model/dataset if missing,
+# trains head_only, then trains & evaluates lora_attn, lora_mlp, and lora_both)
+python scripts/train_all.py
+
 # Train the head-only (linear probe) baseline on SST-5
 python scripts/train.py --mode head_only --epochs 5 --output-dir outputs/head_only
 
