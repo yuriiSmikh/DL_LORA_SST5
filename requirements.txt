@@ -1,0 +1,17 @@
+# Core Hugging Face fine-tuning ecosystem
+transformers
+peft
+datasets
+evaluate
+accelerate
+huggingface-hub
+safetensors
+bitsandbytes
+
+# Metrics, analysis, and plotting
+scikit-learn
+scipy
+numpy
+pandas
+matplotlib
+tqdm
