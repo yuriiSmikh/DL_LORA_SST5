@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 import torch
 from datasets import load_dataset
-from peft import LoraConfig, PeftModel, TaskType, get_peft_model
+from peft import LoraConfig, PeftModel, PromptTuningConfig, PromptTuningInit, TaskType, get_peft_model
 from sklearn.metrics import accuracy_score, f1_score
 from transformers import (
     AutoModelForSequenceClassification,
@@ -55,7 +55,7 @@ LABEL_NAMES = [
     "very positive",
 ]
 
-VALID_MODES = ("head_only", "lora_attn", "lora_mlp", "lora_both", "full")
+VALID_MODES = ("head_only", "lora_attn", "lora_mlp", "lora_both", "full", "prompt_tuning")
 
 MODE_DEFAULT_LR: dict[str, float] = {
     "head_only": 1e-3,
@@ -63,6 +63,7 @@ MODE_DEFAULT_LR: dict[str, float] = {
     "lora_mlp": 2e-4,
     "lora_both": 2e-4,
     "full": 2e-5,
+    "prompt_tuning": 1e-2,
 }
 
 # Pre-wired LoRA target linear-layer presets for SmolLM2 / Llama architecture
@@ -154,6 +155,20 @@ def configure_trainable_model(
             "--mode 'full' is not implemented yet. "
             "Currently --mode head_only, lora_attn, lora_mlp, and lora_both are enabled."
         )
+
+    if args.mode == "prompt_tuning":
+        model.score.to(torch.float32)
+        pt_config = PromptTuningConfig(
+            task_type=TaskType.SEQ_CLS,
+            num_virtual_tokens=args.num_virtual_tokens,
+            prompt_tuning_init=PromptTuningInit.TEXT,
+            prompt_tuning_init_text=args.prompt_init_text,
+            tokenizer_name_or_path=args.model_path,
+        )
+        model = get_peft_model(model, pt_config)
+
+        model.prompt_encoder.to(torch.float32)
+        return model
 
     raise ValueError(f"Unsupported mode: {args.mode}")
 
@@ -413,7 +428,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="head_only",
         choices=list(VALID_MODES),
-        help="Training mode (default: head_only). Supports head_only, lora_attn, lora_mlp, lora_both.",
+        help="Training mode (default: head_only). Supports head_only, lora_attn, lora_mlp, lora_both prompt_tuning.",
     )
 
     # Paths
@@ -535,6 +550,21 @@ def parse_args() -> argparse.Namespace:
         help="Reserved flag for 4-bit NF4 quantized backbone (CUDA + bitsandbytes).",
     )
 
+    # Prompt tuning
+    parser.add_argument(
+        "--num-virtual-tokens",
+        type=int,
+        default=20,
+        help="Number of learnable prompt vectors for prompt_tuning (default: 20).",
+    )
+
+    parser.add_argument(
+        "--prompt-init-text",
+        type=str,
+        default="Classify the sentiment of this movie review:",
+        help="Text used to initialise the prompt vectors.",
+    )
+
     # Hardware & reproducibility
     parser.add_argument(
         "--device",
@@ -586,7 +616,7 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(args.model_path)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "right"
+    tokenizer.padding_side = "left" if args.mode == "prompt_tuning" else "right"
 
     id2label = {i: name for i, name in enumerate(LABEL_NAMES)}
     label2id = {name: i for i, name in enumerate(LABEL_NAMES)}
@@ -753,6 +783,8 @@ def main() -> None:
             "lora_dropout": args.lora_dropout,
             "lora_target_modules": lora_targets,
             "use_qlora": args.use_qlora,
+            "num_virtual_tokens": args.num_virtual_tokens,
+            "prompt_init_text": args.prompt_init_text,
             "device": str(device),
             "dtype": resolved_dtype,
             "seed": args.seed,

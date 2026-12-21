@@ -26,7 +26,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from datasets import load_dataset
-from peft import PeftConfig, PeftModel
+from peft import PeftConfig, PeftModel, PeftType
 from sklearn.metrics import (
     accuracy_score,
     classification_report,
@@ -108,6 +108,9 @@ def load_model_and_tokenizer(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
+    if adapter_path is not None:
+        if PeftConfig.from_pretrained(adapter_path).peft_type == PeftType.PROMPT_TUNING:
+            tokenizer.padding_side = "left"
 
     id2label = {i: name for i, name in enumerate(LABEL_NAMES)}
     label2id = {name: i for i, name in enumerate(LABEL_NAMES)}
